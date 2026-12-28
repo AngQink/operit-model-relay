@@ -1,0 +1,18 @@
+{
+	admin off
+	persist_config off
+	auto_https disable_redirects
+	acme_ca https://acme-v02.api.letsencrypt.org/directory
+	servers {
+		protocols h1 h2
+	}
+}
+https://model.example.com:18443 {
+	bind 127.0.0.1
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+		propagation_delay 25s
+		propagation_timeout -1
+	}
+	reverse_proxy 127.0.0.1:18081
+}

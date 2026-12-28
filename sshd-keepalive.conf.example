@@ -1,0 +1,5 @@
+# OpenSSH server example
+# Review the global scope and existing Match blocks before applying.
+ClientAliveInterval 30
+ClientAliveCountMax 3
+GatewayPorts no

@@ -2,7 +2,7 @@
 
 通过 Operit 远程调用 Windows 电脑上的 llama.cpp 模型。手机发送第一条普通消息时，电脑加载模型并流式返回结果。最后一个请求结束后，模型默认空闲 10 分钟自动卸载。
 
-[部署指南](docs/deployment.md) · [运行与排障](docs/operations.md) · [转发服务](relay.py) · [离线测试](test_relay.py)
+[部署指南](docs/deployment.md) · [运行与排障](docs/operations.md) · [休眠对比](docs/idle-unload.md) · [转发服务](relay.py) · [离线测试](test_relay.py)
 
 ## 通信架构
 

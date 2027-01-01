@@ -1,25 +1,30 @@
 # 部署指南
 
-## 准备运行环境
+先读[三条路线的对比](routes.md)。所有路线完成第一节，A 随后回到私网配置，B 和 C 继续设置 VPS。只有 C 需要最后的证书步骤。
 
-以下命令在项目根目录的 PowerShell 7 中运行。使用同一个 Windows 账户完成初始化并运行计划任务。需要 Python、pythonw、pywin32 和 OpenSSH 客户端。
+<a id="prepare"></a>
+## 公共准备
+
+以下命令在项目根目录的 PowerShell 7 中运行。使用同一个 Windows 账户完成初始化并运行计划任务。需要 Python、pythonw、pywin32。B、C 还需 OpenSSH 客户端。
 
 ```powershell
-Get-Command python.exe, pythonw.exe, pwsh.exe, ssh.exe
+Get-Command python.exe, pythonw.exe, pwsh.exe
 python -m pip install pywin32
 python -I test_relay.py
+python -I test_profiles.py
 ```
 
-离线测试使用模拟模型。五项测试通过后，再配置实际推理服务。
+离线测试使用模拟模型。五项转发测试与六项模式测试通过后，再配置实际推理服务。
 
 | 路径 | 内容 |
 | --- | --- |
-| `runtime/caddy.exe` | 包含 Cloudflare DNS 插件的 Caddy。 |
+| `runtime/caddy.exe` | 仅 C 需要。包含 Cloudflare DNS 插件的 Caddy。 |
 | `runtime/llama-server.exe` | 与 GPU 和模型兼容的运行时，依赖库放在同一目录。 |
 | `models/` | GGUF 权重。示例检查两个分片，启动时传入第一片。 |
 | `Start-Model.ps1` | 定义文件名、模型别名、上下文、缓存和设备参数。 |
 
 ```powershell
+# 仅 C 执行下一行
 .\runtime\caddy.exe list-modules | Select-String dns.providers.cloudflare
 .\runtime\llama-server.exe --help
 ```
@@ -28,14 +33,22 @@ python -I test_relay.py
 
 核对 `Start-Model.ps1` 的参数，尤其是 CUDA0、MoE 专家层、量化缓存和延迟加载。使用单文件模型时，修改 `$gguf` 并移除 `$part` 的定义与检查。不支持的参数应按运行时帮助调整。保留模型别名 `local-model` 和回环监听。
 
-## 连接 VPS 与电脑
+### 初始化模型密钥
 
-示例使用 `model.example.com`。将它统一替换为自己控制的子域名，涉及 Caddyfile、VPS 映射、代理规则、测试命令和 Operit 地址。
+在私有目录中运行 `pwsh -NoProfile -File .\Init-Key.ps1`，按提示输入密码管理器生成的至少 32 个随机十六进制字符。密钥由当前 Windows 账户通过 DPAPI 保存。手机选择 OpenAI 本地，模型名填 `local-model`，密钥填同一值。不要把密钥放进 URL。
+
+在 `background.py` 顶部设置 `PROFILE`。A 使用 `"private"`，现在回到[路线 A](routes.md#a)。B 使用 `"vps-http"`，C 保留 `"vps-https"`。未知值会阻止启动。切换前运行 `.\Stop.cmd` 并等待退出，另行移除不再需要的 Serve 映射。
+
+<a id="vps"></a>
+## B 和 C · 连接 VPS 与电脑
+
+B 可直接使用内部别名 `model.example.com`。C 将它统一替换为自己控制的子域名，涉及 Caddyfile、VPS 映射、代理规则、测试命令和 Operit 地址。
 
 | 监听地址 | 位置与用途 |
 | --- | --- |
-| `127.0.0.1:18443` | VPS 上的 SSH 回环入口，接收代理连接。 |
-| `127.0.0.1:18443` | 电脑上的 Caddy，负责 TLS 握手与解密。 |
+| `127.0.0.1:18080` | 仅 B，VPS 回环入口，转发到电脑 18081。 |
+| `127.0.0.1:18443` | 仅 C，VPS 上的 SSH 回环入口，接收代理连接。 |
+| `127.0.0.1:18443` | 仅 C，电脑上的 Caddy，负责 TLS 握手与解密。 |
 | `127.0.0.1:18081` | 电脑上的 Python 转发服务，执行认证和请求调度。 |
 | `127.0.0.1:18082` | 电脑上的 llama-server，仅在加载模型后监听。 |
 
@@ -61,18 +74,18 @@ Host relay-host
 - DOMAIN,model.example.com,RelayNode
 ```
 
-后台会创建 `-R 127.0.0.1:18443:127.0.0.1:18443` 转发。第一个地址属于 VPS，第二个属于电脑。不要另开相同的 SSH 转发。
+没有自有域名时将 `HostName` 替换为 VPS 地址。先确认代理只能访问预期的回环入口。B 到这里转到[路线 B](routes.md#b)，跳过余下步骤。
 
-## 配置凭据与 HTTPS
+C 的后台会创建 `-R 127.0.0.1:18443:127.0.0.1:18443` 转发。第一个地址属于 VPS，第二个属于电脑。不要另开相同的 SSH 转发。
+
+## C · 配置 DNS 凭据与 HTTPS
 
 模型密钥和 DNS 令牌分别管理。模型密钥用于 Operit 与转发服务之间的认证，DNS 令牌只交给 Caddy，用于签发和续签证书。
 
-1. 用密码管理器生成至少 32 个随机十六进制字符，运行第一条命令并输入模型密钥。在 Operit 中使用同一密钥。
-2. 在 Cloudflare 创建仅限目标区域的令牌，授予 Zone Read 和 DNS Edit 权限。运行第二条命令，在输入窗口粘贴令牌。
-3. 在 `Caddyfile` 中确认站点名与手机地址一致，再运行第三条命令，保持窗口开启。
+1. 在 Cloudflare 创建仅限目标区域的令牌，授予 Zone Read 和 DNS Edit 权限。运行第一条命令，在输入窗口粘贴令牌。
+2. 在 `Caddyfile` 中确认站点名与手机地址一致，再运行第二条命令，保持窗口开启。
 
 ```powershell
-pwsh -NoProfile -File .\Init-Key.ps1
 pwsh -NoProfile -STA -File .\Set-CloudflareToken.ps1
 .\Start.cmd
 ```

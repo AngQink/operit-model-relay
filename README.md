@@ -2,26 +2,25 @@
 
 通过 Operit 远程调用 Windows 电脑上的 llama.cpp 模型。手机发送第一条普通消息时，电脑加载模型并流式返回结果。最后一个请求结束后，模型默认空闲 10 分钟自动卸载。
 
-[部署指南](docs/deployment.md) · [运行与排障](docs/operations.md) · [休眠对比](docs/idle-unload.md) · [转发服务](relay.py) · [离线测试](test_relay.py)
+## 先选一条路线
 
-## 通信架构
+| 你手头有什么 | 推荐入口 | 手机到电脑的保护 | 示例模式 |
+| --- | --- | --- | --- |
+| 只有手机和电脑 | **A · Tailscale Serve** | 私网 HTTPS，无需自建服务器或购买域名 | `private` |
+| 有自管 VPS，没有域名 | **B · 内部别名** | 代理与 SSH 分段加密，VPS 可读对话和密钥 | `vps-http` |
+| 有 VPS 和可控域名 | **C · Caddy HTTPS** | 手机校验证书，TLS 在电脑终止 | `vps-https` |
 
-```mermaid
-flowchart LR
-    A["Operit"] <-->|HTTPS| B["手机代理"]
-    B <-->|代理连接| C["VPS 回环端口"]
-    C <-->|SSH 反向隧道| D["电脑 · Caddy"]
-    D <-->|本机 HTTP| E["relay.py"]
-    E <-->|按需加载| F["llama-server"]
-```
+[三条路线的架构图与取舍](docs/routes.md) · [部署指南](docs/deployment.md) · [运行与排障](docs/operations.md) · [休眠对比](docs/idle-unload.md)
 
-TLS 连接从 Operit 延伸到电脑上的 Caddy。代理节点按域名选择回环端口，转发加密字节流。电脑主动建立 SSH 隧道，家庭路由器无需配置端口映射。
+三种模式共用同一套模型服务。Windows 电脑需要登录、联网并保持唤醒。手机切换网络后能否连接，取决于私网或代理链路。模型加载速度另受内存、显存和文件缓存影响。
 
-## 使用条件
+## 从哪里开始
 
-- Windows 电脑保持登录、联网且未休眠。模型卸载后，SSH、Caddy 和 Python 转发服务继续运行。
-- VPS 运行 OpenSSH 和支持远端域名解析的代理服务。手机能通过指定节点访问 VPS 的回环端口。
-- 使用 Cloudflare 托管的域名，通过 DNS-01 申请证书。模型子域名无需公开指向 VPS。
+1. 阅读[路线对比](docs/routes.md)，在 [background.py](background.py) 顶部设置 `PROFILE`。默认 C，切换模式要重启后台。
+2. 按[公共准备](docs/deployment.md#prepare)配置运行时、模型和密钥。A、B 可跳过 Caddy 与 DNS 令牌。
+3. 完成所选路线的连接检查，发送 `/status` 确认模型状态，再发送普通消息。先手动验收，最后启用登录任务。
+
+**信任边界**　B 只适用于可信节点和非敏感联调。A 需要管理私网权限，C 需要维护证书。三种模式均保留模型认证，Python 与模型服务仅监听电脑回环。
 
 ## 手机控制
 

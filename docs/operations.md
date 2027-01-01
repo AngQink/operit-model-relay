@@ -1,8 +1,18 @@
 # 运行与排障
 
-## 验证连接
+## 分层验收
 
-在电脑 PowerShell 中逐条执行。将域名和 SOCKS 端口换成实际值。每一步预期返回 `{"status":"ok"}`。这些检查都不会加载模型。
+所有路线先在电脑运行 `curl.exe --noproxy "*" -fsS http://127.0.0.1:18081/health`。预期收到 `{"status":"ok"}`。再从手机访问对应入口的 `/health` 与 `/v1/models`。后者未携带模型密钥时应返回 401。若出现证书错误，停止测试并检查主机名、时间和信任链。
+
+| 路线 | 下一步 | 失败时检查 |
+| --- | --- | --- |
+| A | [私网入口](routes.md#a) | 两端在线、访问策略、Serve 状态和手机 VPN 冲突 |
+| B | [节点内部别名](routes.md#b) | 18080 回环、远端解析、手机 HTTP 限制 |
+| C | 以下五步 | 每次只排查第一个失败的环节 |
+
+### C · 验证 HTTPS 连接
+
+在电脑 PowerShell 中逐条执行。将域名和 SOCKS 端口换成实际值。除地址查询外，预期返回 `{"status":"ok"}`。这些检查都不会加载模型。
 
 ```powershell
 $site = "model.example.com"
@@ -50,7 +60,7 @@ Get-ScheduledTask -TaskName ModelRelay
 
 | 组件 | 运行行为 |
 | --- | --- |
-| `background.py` | 监控 SSH、Caddy 和转发进程。SSH 断线后按 1 至 30 秒退避重连。 |
+| `background.py` | 监控转发进程，B、C 管理 SSH，仅 C 管理 Caddy。SSH 断线后按 1 至 30 秒退避重连。 |
 | `managed.py` | 通过 Windows Job Object 管理进程树并轮换日志。 |
 | `relay.py` | 每个实例一次运行一个推理请求，最多再等待四个。请求体上限 32 MiB。 |
 | `llama-server` | 按需启动，先检查健康状态和模型别名，再接收推理请求。 |
@@ -61,7 +71,7 @@ Get-ScheduledTask -TaskName ModelRelay
 
 ### 证书与凭据
 
-Caddy 在运行时管理续签。保持 DNS 令牌有效、系统时间准确、证书目录可写。检查本地证书到期日可运行以下命令。
+仅 C 需要证书维护。Caddy 在运行时管理续签。保持 DNS 令牌有效、系统时间准确、证书目录可写。检查本地证书到期日可运行以下命令。
 
 ```powershell
 Get-ChildItem .\tls -Recurse -Filter *.crt | ForEach-Object {
@@ -71,7 +81,7 @@ Get-ChildItem .\tls -Recurse -Filter *.crt | ForEach-Object {
 }
 ```
 
-更换 DNS 令牌后重新执行保存脚本并重启后台。验证新令牌可用后撤销旧令牌。更换模型密钥时先停止服务，移走原有 `key.dpapi`，重新初始化并同步手机配置。
+C 更换 DNS 令牌后重新执行保存脚本并重启后台。验证新令牌可用后撤销旧令牌。更换模型密钥时先停止服务，移走原有 `key.dpapi`，重新初始化并同步手机配置。
 
 ## 故障定位
 
@@ -87,12 +97,40 @@ Get-ChildItem .\tls -Recurse -Filter *.crt | ForEach-Object {
 | HTTP 429 | 推理队列已满或排队超时，稍后重试。 |
 | HTTP 502 或 503 | 检查转发进程、连接上限、模型启动参数、权重和 service.log。 |
 
-### SSH 保活
+### B 和 C · 先判断是否有旧连接占住端口
 
-客户端每 15 秒探测一次失联连接，连续 3 次无响应后断开。服务端可参考 [sshd-keepalive.conf.example](../sshd-keepalive.conf.example) 设置 30 秒间隔和 3 次上限，减少失联会话占用端口的时间。
+电脑主动连接 VPS，手机请求沿反向转发回到电脑。两条路径分别选路。切换电脑上的 SSH 出口不会自动改变手机代理。
 
-修改前保留管理连接，核对配置范围与 Match 条件。用 `sshd -t` 校验，再用 `sshd -T` 确认有效值。按系统方式重载后另开会话测试。全局设置会影响其他新连接。
+1. 查看 `launcher.log` 中的 SSH 启动和退出时间。将 VPS 日志与本地日志换算到同一时区。若出现 `Address already in use`，在 VPS 上用 `ss -lntp 'sport = :18443'` 核对监听归属。B 把端口换为 18080。
+2. 从 VPS 访问对应的回环健康检查。套接字仍在监听时，请求也可能超时。核实旧会话与当前管理连接的区别，避免批量结束 SSH 进程。
+3. 电脑端 `ServerAliveInterval=15`、`ServerAliveCountMax=3`。服务端[示例](../sshd-keepalive.conf.example)用 10 秒间隔和 3 次上限。无响应时，名义探测窗口约为 45 秒和 30 秒。两端独立计时，重连还受路由和退避影响。短暂网络波动也可能让更短的保活触发断开。
+4. 修改前确认有备用登录渠道，保留原会话。先用 `sshd -t` 校验语法，再用 `sshd -T` 查看全局值。有 `Match` 时，用 `sshd -T -C user=relay-user,host=client.example.com,addr=192.0.2.10` 换入实际客户端信息核对。按系统方式重载，再另开公钥会话验证。全局设置影响所有新连接。
 
-### 验证范围
+SSH 登录优先使用公钥。若要停用密码和键盘交互，先确认所有管理账户均有替代登录方式，并检查多因素认证是否依赖键盘交互。仓库示例不会替你修改登录策略。
 
-参考部署已验证手机 HTTPS 状态查询、代理流式控制回复和未认证请求拒绝。离线测试不覆盖真实模型、证书续签或整机重启。部署到新环境后，请分别验收这些环节。
+### 可选的电脑端选路
+
+默认 `PREFER_PHYSICAL = False`，SSH 遵循系统路由。若电脑的全局代理与隧道依赖同一台 VPS，代理切换可能一并中断 SSH。只有在允许直连、目标有可达的 IPv4 地址且你希望绕开这种依赖时，才将该值改为 `True`。
+
+后台尝试从有默认路由的物理网卡选取源 IPv4，通过 `ssh -b` 绑定。它不修改系统路由。VPN、透明代理或 SSH 的跳板配置仍可能影响实际路径。用以下命令检查 `launcher.log` 所列进程的本地接口，并在服务端核对连接来源。不要公开地址或完整日志。
+
+```powershell
+$sshPid = Read-Host '输入当前隧道的进程号'
+Get-NetTCPConnection -OwningProcess $sshPid -State Established |
+    ForEach-Object { Get-NetIPAddress -IPAddress $_.LocalAddress } |
+    Select-Object InterfaceAlias
+```
+
+找不到合适地址时直接使用默认路径。两次绑定尝试均在 60 秒内退出时，之后 600 秒内的重试走系统默认路径。到期后只有下次重连才重新选路，健康连接保持不动。日志中的 `physical` 表示尝试绑定源地址，`default` 也不保证流量一定经过代理。
+
+### UDP 指标能说明什么
+
+SSH 转发使用 TCP。只有其他环节实际使用 UDP 时，才需要进一步关联 UDP 指标。在 Linux 上可间隔采样 `nstat -az UdpInDatagrams UdpRcvbufErrors` 和 `ss -uanmp`，比较同一时段的增量与套接字丢弃数。系统累计值包含其他进程，已经关闭的套接字可能无法追溯。不要用全机累计值计算这条隧道的丢包率。
+
+### 参考部署的重连测试
+
+在同一台电脑上，绑定物理网卡和默认代理路径各做 30 次 SSH 请求往返，均完成。前者中位数 96.5 ms、最大值 157 ms，后者中位数 104 ms、最大值 196 ms。该短测只反映这两条电脑出口，当时的最大值无法预测长期稳定性。
+
+在没有模型请求时结束单个隧道进程，约 2.3 秒后后台重新启动 SSH。第 5 秒经电脑代理复查，健康检查返回 200，未认证请求返回 401。未模拟持续断网，未在此次切换后重新进行手机实测。三条路线的证据范围见[选型说明](routes.md)。
+
+参考 [SSH 源地址绑定](https://man.openbsd.org/ssh#b) · [客户端保活](https://man.openbsd.org/ssh_config#ServerAliveInterval) · [服务端保活](https://man.openbsd.org/sshd_config#ClientAliveInterval) · [配置检查](https://man.openbsd.org/sshd#T)

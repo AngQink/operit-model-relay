@@ -1,11 +1,42 @@
 """Monitor local relay and SSH separately. No console, no credential arguments."""
-import os, sys, time, shutil, socket
+import os, sys, time, shutil, socket, ipaddress, subprocess
 from pathlib import Path
 import win32file, win32con, win32crypt, pywintypes
 from http.client import HTTPConnection, HTTPException
 ROOT=Path(__file__).resolve().parent
 sys.path.insert(0,str(ROOT))
 from managed import Child, logger
+
+# See docs/routes.md. Plain HTTP requires an explicit profile selection.
+PROFILE = "vps-https"
+PREFER_PHYSICAL = False
+
+def forwarding(profile):
+    return {
+        "private": None,
+        "vps-http": "127.0.0.1:18080:127.0.0.1:18081",
+        "vps-https": "127.0.0.1:18443:127.0.0.1:18443",
+    }[profile]
+
+def direct_bind():
+    # Resolve the current LAN address after DHCP changes, excluding virtual NICs.
+    cmd = """$ids=(Get-NetAdapter -Physical | Where-Object Status -eq Up).ifIndex
+    $r=Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 |
+        Where-Object { $_.ifIndex -in $ids } |
+        Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1
+    if($r){Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $r.ifIndex -AddressState Preferred |
+        Where-Object { !$_.SkipAsSource } | Select-Object -First 1 -ExpandProperty IPAddress}"""
+    try:
+        shell=os.path.join(os.environ['SystemRoot'],'System32','WindowsPowerShell','v1.0','powershell.exe')
+        raw=subprocess.check_output([shell,'-NoProfile','-NonInteractive','-Command',cmd],
+            timeout=8,stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
+        ip=ipaddress.IPv4Address(raw.strip().decode('ascii'))
+        if not (ip.is_loopback or ip.is_link_local or ip.is_unspecified):
+            return ['-b',str(ip)]
+    except (OSError,ValueError,subprocess.SubprocessError):
+        pass
+    return []
+
 
 def healthy():
     conn=HTTPConnection('127.0.0.1',18081,timeout=2)
@@ -18,6 +49,7 @@ def healthy():
         conn.close()
 
 def run():
+    forward=forwarding(PROFILE)
     os.chdir(ROOT)
     try:
         guard=win32file.CreateFile('running.lock',win32con.GENERIC_WRITE,0,None,
@@ -41,6 +73,8 @@ def run():
     if not key.strip(): raise ValueError('empty key')
     relay=tunnel=tls=None
     tls_retry=0
+    failures=0
+    fallback_until=0
     delay=1
     retry=0
     try:
@@ -71,7 +105,7 @@ def run():
                 tls=None
                 tls_retry=time.monotonic()+15
                 log.warning('HTTPS exited')
-            if not tls and time.monotonic()>=tls_retry:
+            if PROFILE=='vps-https' and not tls and time.monotonic()>=tls_retry:
                 try:
                     from https_config import config
                     args,env=config()
@@ -84,18 +118,26 @@ def run():
             if tunnel and not tunnel.alive():
                 tunnel.close()
                 tunnel=None
-                if time.monotonic()-started>60: delay=1
+                if time.monotonic()-started>60:
+                    delay=1
+                    failures=0
+                elif bind:
+                    failures+=1
+                    if failures>=2:
+                        fallback_until=time.monotonic()+600
+                        failures=0
+                        log.warning('direct SSH unstable, use default route on retries for 10 min')
                 retry=time.monotonic()+delay
                 log.warning('SSH exited, retry in %s s',delay)
                 delay=min(30,delay*2)
-            if not tunnel and time.monotonic()>=retry:
-                tunnel=Child([shutil.which('ssh.exe'),'-NT','-o','BatchMode=yes',
+            if forward and not tunnel and time.monotonic()>=retry:
+                bind=direct_bind() if PREFER_PHYSICAL and time.monotonic()>=fallback_until else []
+                tunnel=Child([shutil.which('ssh.exe'),*bind,'-NT','-o','BatchMode=yes',
                     '-o','ConnectTimeout=10','-o','ExitOnForwardFailure=yes',
                     '-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3',
-
-                    '-R','127.0.0.1:18443:127.0.0.1:18443','relay-host'],'tunnel')
+                    '-R',forward,'relay-host'],'tunnel')
                 started=time.monotonic()
-                log.info('SSH started pid=%s',tunnel.pid)
+                log.info('SSH started pid=%s route=%s',tunnel.pid,'physical' if bind else 'default')
             time.sleep(1)
         pause.write_text(session)
     finally:
